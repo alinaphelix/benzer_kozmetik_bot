@@ -118,6 +118,24 @@ INGREDIENT_ALIASES = {
 
 # Вспомогательные компоненты не удаляются из состава, но получают
 # меньший вес при оценке. Это не означает, что они не важны для формулы.
+BRAND_ALIASES = {
+    "церэйв": "cerave", "ля рош позе": "la roche posay",
+    "лярошпозе": "la roche posay", "виши": "vichy",
+    "гарньер": "garnier", "лореаль": "l'oreal",
+    "лореаль": "loreal", "эстель": "estel", "белита": "belita",
+    "вітэкс": "vitex", "флоресан": "floresan", "либридерм": "librederm",
+    "кларанс": "clarins", "эсте лаудер": "estee lauder",
+    "шисейдо": "shiseido", "биодерма": "bioderma",
+}
+
+def normalize_brand(text: str) -> str:
+    """Приводит кириллические написания брендов к латинице."""
+    for k, v in BRAND_ALIASES.items():
+        if k in (text or "").lower():
+            text = re.sub(k, v, text, flags=re.I)
+    return text
+
+
 LOW_WEIGHT_INGREDIENTS = {
     "water", "glycerin", "parfum", "fragrance",
     "phenoxyethanol", "sodium benzoate", "potassium sorbate",
@@ -322,7 +340,8 @@ def product_name_score(query: str, product: dict) -> float:
 
 def source_matches_query(query: str, product: dict) -> bool:
     """Не допускает выдачу состава чужого бренда/товара как искомого."""
-    query_tokens = name_tokens(query)
+    query_norm = normalize_brand(query)
+    query_tokens = name_tokens(query_norm)
     product_tokens = name_tokens(
         f"{product.get('product_name') or ''} {product.get('brands') or ''}"
     )
@@ -330,20 +349,16 @@ def source_matches_query(query: str, product: dict) -> bool:
         return False
     overlap = query_tokens & product_tokens
     score = len(overlap) / len(query_tokens)
-    # После удаления типа продукта первый значимый токен обычно бренд.
-    # Например: «тональный крем belor design party» -> belor,
-    # «шампунь Goldwell Dualsenses» -> goldwell.
-    ordered_query_tokens = re.findall(r"[a-zа-яё0-9]+", query.lower())
-    significant = [
-        token for token in ordered_query_tokens
-        if len(token) > 1 and token not in STOPWORDS
-    ]
-    brand_token = significant[0] if significant else ""
-    if brand_token and brand_token not in product_tokens:
+
+    # Бренд — не первый токен после стоп-слов, а пересечение запроса с полем brands.
+    # Если пользователь не написал бренд — не требуем его совпадения.
+    brand_in_query = name_tokens(query_norm) & name_tokens(product.get("brands") or "")
+    if brand_in_query and not (brand_in_query & product_tokens):
         return False
-    # Обязательное совпадение бренда плюс хотя бы часть названия.
-    # Не требуем совпадения всех слов: каталоги часто сокращают названия.
-    return score >= 0.34 and bool(overlap)
+
+    # Для коротких запросов порог ниже: одно несовпадение не должно отсекать.
+    threshold = 0.25 if len(query_tokens) <= 3 else 0.34
+    return score >= threshold and bool(overlap)
 
 def choose_source_product(query: str, products: list[dict]) -> Optional[dict]:
     eligible = [
@@ -455,9 +470,11 @@ class SearchResultParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == "a" and ("result__a" in attrs.get("class", "") or "result-link" in attrs.get("class", "")):
-            self._href = attrs.get("href")
-            self._text = []
+        if tag == "a":
+            href = attrs.get("href", "")
+            if "uddg=" in href or "duckduckgo.com/l/" in href:
+                self._href = href
+                self._text = []
 
     def handle_data(self, data):
         if self._href:
@@ -506,7 +523,8 @@ async def web_search_results(session: aiohttp.ClientSession, query: str) -> list
                 if response.status == 200:
                     data = await response.json(content_type=None)
                     return [{"title": x.get("title", ""), "url": x.get("url", "")} for x in data.get("results", [])]
-                logger.warning("Tavily вернул HTTP %s", response.status)
+                body = await response.text()
+                logger.warning("Tavily HTTP %s: %s", response.status, body[:300])
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
             logger.warning("Ошибка Tavily: %s", exc)
     try:
@@ -591,7 +609,10 @@ async def find_analogs(
                 seen_codes = set()
                 gathered = []
                 for term in dict.fromkeys(variants):
-                    found = await obf_search(session, search_terms=term, limit=50)
+                    for page in (1, 2):
+                        found = await obf_search(session, search_terms=term, limit=100, page=page)
+                        if not found:
+                            break
                     for item in found:
                         code = str(item.get("code") or "")
                         if code and code not in seen_codes:
@@ -614,6 +635,9 @@ async def find_analogs(
         if not source:
             return [], None
 
+        logger.info("SOURCE: name=%s; brands=%s; code=%s; ingredients_len=%d",
+                    source.get("product_name"), source.get("brands"),
+                    source.get("code"), len(source.get("ingredients_text") or ""))
         source_inci = source.get("ingredients_text") or ""
         source_ingredients = parse_inci(source_inci)
         if len(source_ingredients) < 3:
@@ -655,7 +679,8 @@ async def find_analogs(
             if len(candidate_ingredients) < 3:
                 continue
             score = smart_similarity(source_inci, candidate_inci_text)
-            if score < MIN_SIMILARITY:
+            threshold = 0.18 if len(source_ingredients) <= 8 else MIN_SIMILARITY
+            if score < threshold:
                 continue
             shared = sorted(set(source_ingredients) & set(candidate_ingredients))
             analogs.append({
@@ -674,6 +699,8 @@ async def find_analogs(
             key = item["code"] if item["code"] != "не указан" else item["name"].lower() + "|" + item["brand"].lower()
             if key not in unique or item["score"] > unique[key]["score"]:
                 unique[key] = item
+        logger.info("Аналоги: source_ingredients=%d; candidates=%d; raw_analogs=%d; min_sim=%.2f",
+                    len(source_ingredients), len(candidates_by_code), len(analogs), MIN_SIMILARITY)
         ranked = sorted(unique.values(), key=lambda item: (item["score"], item["shared"]), reverse=True)
         logger.info("Подбор: source=%s; source_type=%s; category=%s; candidates=%s; analogs=%s",
                     actual_name, source.get("source_type"), category, len(candidates_by_code), len(ranked))
